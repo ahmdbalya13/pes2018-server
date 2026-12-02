@@ -1,25 +1,88 @@
-# catch_all.py
-import socket, threading, datetime
+import socket, threading, json, datetime, os
 
-PORTS = [80, 443, 8080, 8443]   # tambah port dari hasil log/Wireshark
+BASE = os.path.dirname(os.path.abspath(__file__))
 
-def listen(port):
-    s = socket.socket()
+DEFAULTS = {"tcp_ports": [80, 443, 8080, 8443], "udp_ports": [3478, 3479]}
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    path = os.path.join(BASE, "config.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            cfg.update(json.load(f))
+    return cfg
+
+CFG = load_config()
+TCP_PORTS = CFG["tcp_ports"]
+UDP_PORTS = CFG["udp_ports"]
+
+LOGDIR = os.path.join(BASE, "logs")
+os.makedirs(LOGDIR, exist_ok=True)
+lock = threading.Lock()
+
+def log(**kw):
+    kw = {"t": datetime.datetime.now().isoformat(timespec="milliseconds"), **kw}
+    line = json.dumps(kw)
+    with lock:
+        print(line, flush=True)
+        with open(os.path.join(LOGDIR, "events.jsonl"), "a") as f:
+            f.write(line + "\n")
+
+def handle_tcp(conn, addr, port):
+    log(kind="tcp_open", peer=addr[0], port=port)
+    conn.settimeout(10)
+    try:
+        while True:
+            data = conn.recv(4096)
+            if not data:
+                break
+            log(kind="tcp_data", peer=addr[0], port=port, size=len(data), hex=data[:64].hex())
+            with open(os.path.join(LOGDIR, f"raw_tcp_{port}.bin"), "ab") as f:
+                f.write(data)
+    except Exception:
+        pass
+    finally:
+        conn.close()
+        log(kind="tcp_close", peer=addr[0], port=port)
+
+def tcp_server(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("0.0.0.0", port))
+    try:
+        s.bind(("0.0.0.0", port))
+    except OSError as e:
+        log(kind="bind_failed", proto="tcp", port=port, error=str(e))
+        return
     s.listen(5)
+    log(kind="listening", proto="tcp", port=port)
     while True:
-        c, a = s.accept()
-        c.settimeout(5)
-        try:
-            d = c.recv(4096)
-        except Exception:
-            d = b""
-        print(datetime.datetime.now(), port, a[0], len(d), d[:48].hex())
-        with open(f"cap_{port}.bin", "ab") as f:
-            f.write(d)
-        c.close()
+        conn, addr = s.accept()
+        threading.Thread(target=handle_tcp, args=(conn, addr, port), daemon=True).start()
 
-for p in PORTS:
-    threading.Thread(target=listen, args=(p,), daemon=True).start()
-input("Menangkap... tekan Enter untuk berhenti\n")
+def udp_server(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("0.0.0.0", port))
+    except OSError as e:
+        log(kind="bind_failed", proto="udp", port=port, error=str(e))
+        return
+    log(kind="listening", proto="udp", port=port)
+    while True:
+        data, addr = s.recvfrom(4096)
+        log(kind="udp_data", peer=addr[0], src_port=addr[1], port=port, size=len(data), hex=data[:64].hex())
+        with open(os.path.join(LOGDIR, f"raw_udp_{port}.bin"), "ab") as f:
+            f.write(data)
+
+def main():
+    for p in TCP_PORTS:
+        threading.Thread(target=tcp_server, args=(p,), daemon=True).start()
+    for p in UDP_PORTS:
+        threading.Thread(target=udp_server, args=(p,), daemon=True).start()
+    print("Menangkap... tekan Ctrl+C untuk berhenti", flush=True)
+    threading.Event().wait()
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("Berhenti.")
